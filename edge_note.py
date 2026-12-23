@@ -119,6 +119,11 @@ class LocalDatabase:
             """)
             conn.commit()
 
+    def count_all_notes(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM notes").fetchone()
+            return int(row["cnt"]) if row else 0
+
     def list_active_notes(self):
         with self._connect() as conn:
             rows = conn.execute(
@@ -454,7 +459,6 @@ class AccountDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
 
-        # 云端服务配置（可直接填在软件里，免改代码）
         layout.addWidget(QLabel("云端服务配置（Supabase，免费自建）："))
         self.url_input = QLineEdit(self.cloud.get_supabase_url())
         self.url_input.setPlaceholderText("Project URL，例如 https://xxxx.supabase.co")
@@ -563,6 +567,15 @@ class EdgeNoteWindow(QWidget):
         self._build_ui()
         self._init_tray()
         self._init_timers()
+
+        # 仅在首次全新安装（数据库完全为空）时创建一条欢迎便签
+        if self.db.count_all_notes() == 0:
+            welcome_id = str(uuid.uuid4())
+            self.db.save_note(
+                welcome_id,
+                "欢迎使用 EdgeNote",
+                "<p>鼠标移到屏幕右侧边缘展开，移开自动收起。</p>"
+            )
 
         self.refresh_note_list(select_first=True)
         self.position_to_edge(collapsed=True, animate=False)
@@ -705,6 +718,8 @@ class EdgeNoteWindow(QWidget):
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.note_list = QListWidget()
         self.note_list.currentItemChanged.connect(self._on_note_selected)
+        self.note_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.note_list.customContextMenuRequested.connect(self._show_note_list_menu)
         splitter.addWidget(self.note_list)
 
         self.editor = RichNoteEditor()
@@ -820,15 +835,25 @@ class EdgeNoteWindow(QWidget):
         self._is_pinned = checked
         self.btn_pin.setText("已固定" if checked else "固定")
 
+    def _set_empty_editor_state(self):
+        self._loading_note = True
+        self.current_note_id = None
+        self.editor.clear()
+        self.editor.setEnabled(False)
+        self.editor.setPlaceholderText("暂无便签，请点击上方「+ 新建便签」开始记录")
+        self.btn_img.setEnabled(False)
+        self.btn_delete.setEnabled(False)
+        self._loading_note = False
+
     def refresh_note_list(self, select_id: str = None, select_first: bool = False):
         notes = self.db.list_active_notes()
         self.note_list.blockSignals(True)
         self.note_list.clear()
 
         if not notes:
-            new_id = str(uuid.uuid4())
-            self.db.save_note(new_id, "欢迎使用 EdgeNote", "<p>鼠标移到屏幕右侧边缘展开，移开自动收起。</p>")
-            notes = self.db.list_active_notes()
+            self.note_list.blockSignals(False)
+            self._set_empty_editor_state()
+            return
 
         target_row = 0
         for idx, n in enumerate(notes):
@@ -846,21 +871,25 @@ class EdgeNoteWindow(QWidget):
             self._load_note_into_editor(self.note_list.currentItem())
 
     def _on_note_selected(self, current: QListWidgetItem, previous: QListWidgetItem):
-        if previous is not None:
+        if previous is not None and self.current_note_id:
             self.save_current_note()
         self._load_note_into_editor(current)
 
     def _load_note_into_editor(self, item: QListWidgetItem):
         if not item:
-            self.current_note_id = None
-            self.editor.clear()
+            self._set_empty_editor_state()
             return
         note_id = item.data(Qt.ItemDataRole.UserRole)
         note = self.db.get_note(note_id)
         if not note:
+            self._set_empty_editor_state()
             return
         self._loading_note = True
         self.current_note_id = note_id
+        self.editor.setEnabled(True)
+        self.editor.setPlaceholderText("输入便签内容... 支持文字复制粘贴、直接 Ctrl+V 粘贴截图")
+        self.btn_img.setEnabled(True)
+        self.btn_delete.setEnabled(True)
         self.editor.setHtml(note["content_html"] or "")
         self._loading_note = False
 
@@ -902,23 +931,57 @@ class EdgeNoteWindow(QWidget):
         self.refresh_note_list(select_id=new_id)
         self.editor.setFocus()
 
-    def delete_current_note(self):
-        if not self.current_note_id:
+    def _show_note_list_menu(self, pos: QPoint):
+        item = self.note_list.itemAt(pos)
+        if not item:
             return
+        self.note_list.setCurrentItem(item)
         self._dialog_open = True
-        reply = QMessageBox.question(
-            self, "确认删除", "确定要删除当前便签吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
+        self.collapse_timer.stop()
+        menu = QMenu(self)
+        act_del = menu.addAction("删除此便签")
+        chosen = menu.exec(self.note_list.mapToGlobal(pos))
         self._dialog_open = False
-        if reply == QMessageBox.StandardButton.Yes:
-            self.db.soft_delete_note(self.current_note_id)
+        if chosen == act_del:
+            self.delete_current_note()
+
+    def delete_current_note(self):
+        target_id = self.current_note_id
+        if not target_id:
+            item = self.note_list.currentItem()
+            if item:
+                target_id = item.data(Qt.ItemDataRole.UserRole)
+        if not target_id:
+            self.status_lbl.setText("没有可删除的便签")
+            return
+
+        self.save_timer.stop()
+        self.collapse_timer.stop()
+        self._dialog_open = True
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("确认删除")
+        msg.setText("确定要删除当前选中的便签吗？")
+        msg.setIcon(QMessageBox.Icon.Question)
+        msg.setWindowFlags(msg.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
+        btn_yes = msg.addButton("确认删除", QMessageBox.ButtonRole.AcceptRole)
+        msg.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        msg.exec()
+
+        self._dialog_open = False
+
+        if msg.clickedButton() == btn_yes:
+            self.db.soft_delete_note(target_id)
             self.current_note_id = None
             self.refresh_note_list(select_first=True)
+            self.status_lbl.setText("已删除便签")
             if self.cloud.is_logged_in():
                 self.trigger_sync()
 
     def insert_image_from_file(self):
+        if not self.current_note_id:
+            self.create_new_note()
+        self.collapse_timer.stop()
         self._dialog_open = True
         file_path, _ = QFileDialog.getOpenFileName(
             self, "选择图片", "",
@@ -942,6 +1005,7 @@ class EdgeNoteWindow(QWidget):
 
     def _open_account_dialog(self):
         self.save_current_note()
+        self.collapse_timer.stop()
         self._dialog_open = True
         dlg = AccountDialog(self.cloud, self)
         accepted = dlg.exec() == QDialog.DialogCode.Accepted
